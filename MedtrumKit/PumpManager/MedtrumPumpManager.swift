@@ -70,6 +70,10 @@ public class MedtrumPumpManager: DeviceManager {
     private let logDeviceIdentifierLock = NSLock()
     private var logDeviceIdentifierStorage = ""
 
+    // Claimed before the bolus is sent: bolusDose is only set once the patch has accepted it
+    private let bolusEnactLock = NSLock()
+    private var isEnactingBolus = false
+
     /// for host-app logging
     var logDeviceIdentifier: String {
         logDeviceIdentifierLock.withLock { logDeviceIdentifierStorage }
@@ -82,11 +86,13 @@ public class MedtrumPumpManager: DeviceManager {
 
     var bluetooth: BluetoothManager!
     /// `withBluetooth` false is for tests, which can't create a restoring central manager.
-    init(state: MedtrumPumpState, withBluetooth: Bool = true) {
+    init(state: MedtrumPumpState, bluetooth: BluetoothManager? = nil, withBluetooth: Bool = true) {
         self.state = state
         oldState = MedtrumPumpState(rawValue: state.rawValue)
-        if withBluetooth {
-            bluetooth = BluetoothManager(knownPeripheralIdentifier: state.peripheralIdentifier, released: state.controlReleased || state.refusesAfterForeignDelivery)
+        if let bluetooth {
+            self.bluetooth = bluetooth
+        } else if withBluetooth {
+            self.bluetooth = BluetoothManager(knownPeripheralIdentifier: state.peripheralIdentifier, released: state.controlReleased || state.refusesAfterForeignDelivery)
         }
         refreshLogDeviceIdentifier()
 
@@ -431,10 +437,22 @@ public extension MedtrumPumpManager {
         activationType: LoopKit.BolusActivationType,
         completion: @escaping (LoopKit.PumpManagerError?) -> Void
     ) {
-        guard state.bolusState == .noBolus else {
+        let claimed = bolusEnactLock.withLock {
+            guard !isEnactingBolus, state.bolusState == .noBolus else {
+                return false
+            }
+            isEnactingBolus = true
+            return true
+        }
+        guard claimed else {
             log.error("Pump is in bolus state...")
             completion(.deviceState(MedtrumConnectError.isBolussing))
             return
+        }
+
+        let completion: (LoopKit.PumpManagerError?) -> Void = { error in
+            self.bolusEnactLock.withLock { self.isEnactingBolus = false }
+            completion(error)
         }
 
         guard state.basalState != .suspended else {
@@ -443,32 +461,35 @@ public extension MedtrumPumpManager {
             return
         }
 
-        let duration = estimatedDuration(toBolus: units)
-        log.info("Enact bolus - \(units)U, \(duration)sec")
+        let enactUnits = roundToSupportedBolusVolume(units: units)
+        guard enactUnits > 0 else {
+            log.error("Bolus of \(units)U is below the minimum bolus...")
+            completion(.deviceState(MedtrumConnectError.isBelowMinimumBolus))
+            return
+        }
+
+        let duration = estimatedDuration(toBolus: enactUnits)
+        log.info("Enact bolus - \(enactUnits)U, \(duration)sec")
 
         ensureConnectedAndActive { error in
             if let error = error {
                 self.log.error("Failed to connect: \(error.localizedDescription)")
-                self.resetBolusState()
-
                 completion(.communication(error))
                 return
             }
 
             let sentAt = Date.now
-            let writeResult = self.bluetooth.write(SetBolusPacket(bolusAmount: units))
+            let writeResult = self.bluetooth.write(SetBolusPacket(bolusAmount: enactUnits))
             if case let .failure(error) = writeResult {
                 self.log.error("Failed to write: \(error.localizedDescription)")
                 self.noteUnansweredDeliveryCommand(sentAt: sentAt, error: error)
-                self.resetBolusState()
-
                 completion(.communication(error))
                 return
             }
 
             let doseEntry = UnfinalizedDose(
                 decisionId: decisionId,
-                units: units,
+                units: enactUnits,
                 duration: duration,
                 activationType: activationType,
                 insulinType: self.state.insulinType
@@ -482,12 +503,6 @@ public extension MedtrumPumpManager {
 
             completion(nil)
         }
-    }
-
-    private func resetBolusState() {
-        state.bolusDose = nil
-        state.cancelingBolusSince = nil
-        notifyStateDidChange()
     }
 
     func cancelBolus(completion: @escaping (LoopKit.PumpManagerResult<LoopKit.DoseEntry?>) -> Void) {
@@ -558,7 +573,8 @@ public extension MedtrumPumpManager {
         automatic: Bool,
         completion: @escaping (LoopKit.PumpManagerError?) -> Void
     ) {
-        log.info("Setting temp basal at \(unitsPerHour)U/hr for \(duration)s")
+        let rate = roundToSupportedBasalRate(unitsPerHour: unitsPerHour)
+        log.info("Setting temp basal at \(rate)U/hr for \(duration)s")
 
         guard state.bolusState == .noBolus else {
             log.error("Pump is in bolus state...")
@@ -574,7 +590,7 @@ public extension MedtrumPumpManager {
             }
 
             self.deliveryCommandLock.lock()
-            let result = self.writeTempBasal(decisionId: decisionId, unitsPerHour: unitsPerHour, duration: duration, automatic: automatic)
+            let result = self.writeTempBasal(decisionId: decisionId, unitsPerHour: rate, duration: duration, automatic: automatic)
             self.deliveryCommandLock.unlock()
             completion(result)
         }
@@ -1096,6 +1112,7 @@ public extension MedtrumPumpManager {
             (state.pumpState.isTerminated || state.pumpState.isSetup || (statusIsCurrent && !state.pumpState.isDelivering))
         let events = hasStopped ? finalizeInterruptedBolus() : stoppedDelivery(at: stoppedAt)
 
+        retractExpiryAlert()
         state.patchId = Data()
         state.pumpState = .none
         state.backupSessionToken = state.sessionToken
@@ -1236,6 +1253,17 @@ public extension MedtrumPumpManager {
                         }
                     )
                 }
+            }
+        }
+    }
+
+    // Loop keeps a pending delayed alert when one with the same identifier is issued again,
+    // so the old patch's reminder must go before the next patch schedules its own.
+    private func retractExpiryAlert() {
+        let identifier = MedtrumAlert.patchExpiredNotification(after: 0).alert.identifier
+        pumpDelegate.notify { delegate in
+            Task {
+                await delegate?.retractAlert(identifier: identifier)
             }
         }
     }
