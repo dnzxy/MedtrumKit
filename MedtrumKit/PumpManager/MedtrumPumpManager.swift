@@ -111,7 +111,7 @@ public class MedtrumPumpManager: DeviceManager {
             )
         #endif
 
-        bluetooth?.pumpManager = self
+        self.bluetooth?.pumpManager = self
         MedtrumLogger.pumpManager = self
     }
 
