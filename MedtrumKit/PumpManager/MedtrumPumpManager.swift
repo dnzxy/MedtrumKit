@@ -993,7 +993,8 @@ public extension MedtrumPumpManager {
         }
     }
 
-    func forceDeactivatePatch() {
+    /// Ends the patch session without reaching the patch, and with it any hand-off, so a new patch can be activated.
+    public func forceDeactivatePatch() {
         log.info("Force deactivating patch...")
 
         endPatchSession(at: Date.now, statusIsCurrent: false)
